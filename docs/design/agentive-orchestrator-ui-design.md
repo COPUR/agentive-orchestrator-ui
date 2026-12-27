@@ -134,3 +134,43 @@ For a ~9 GiB RAM host at 91% disk (~8 GiB free), AOUI runs as one stateless Pyth
 7. **COSMIC Arithmetic Verified**: Re-verified every COSMIC functional-process row (`E + X + R + W = Subtotal`), card total, and `AOUI-E` epic roll-up (`16 + 24 + 34 + 2 = 76 CFP`, matching `14 + 17 + 15 + 16 + 14 = 76 CFP`).
 8. **Lean Scope & Traceability Preserved**: Added zero screens (4 workspaces + Evidence Drawer) and retained the full seven-stage traceability table.
 9. **Anonymity & Field Neutrality**: Kept vendor-neutral, anonymous wording throughout while retaining `TemporalNamespace` as the existing card mapping field label.
+
+## 14. Owner-Requested Agent Fleet and Cost/Effort Accounting (Defined Backlog Features)
+
+**Status:** Defined, scoped backlog features requested by the owner on 27 Dec 2026. They are specified here and in `features/`, and are **not** part of the first build card `AOUI-2` (Phase 0 onboarding) or of the Phase 1 cards `AOUI-3`..`AOUI-6`. No new workspace is added: the panels live inside **W1 Portfolio & Run Ledger** and reuse the Evidence & Lineage Drawer. Records are anonymised: role-based logical agent names only, no personal names, prompt bodies, secrets, hosts, ports, or filesystem paths.
+
+### 14.1 Traceability
+
+| ID | Stage | Requirement | Source | Screen / Feature |
+|---|---|---|---|---|
+| R8 | Build / Operate | Per-dispatch role, resolved model, effort, rework round, capability tier, units/tokens, and estimated cost are emitted and persisted durably for live and historical accounting. | Owner request (27 Dec 2026); agent-economics metadata and benchmarking skill (per-prompt metadata log); SPACE (Forsgren et al., 2021) | **Precondition** (`AOUI-F12`) feeding **W1** panels |
+| R9 | Build | Show, per active agent, role, resolved model, effort tier, current workflow/card, rework-round count, and chosen capability tier. | Owner request (27 Dec 2026); rework-escalation rule (route to a more capable tier vs refine input) | **W1 Agent-Fleet Panel** (`AOUI-F13`) |
+| R10 | Operate / Learn | Account for units/tokens per agent, role, and job, with day/week rollups, daily-cap status, and effort x model estimated cost. | Owner request (27 Dec 2026); agent-economics metrics (cost units per point, model mix) | **W1 Cost & Effort Accounting Panel** (`AOUI-F14`) |
+
+### 14.2 `AOUI-F12` Precondition: Dispatch Metadata Emission and Durable Ledger (orchestrator repository)
+
+- **Emit**: for every dispatch the orchestrator emits one metadata record. The record keeps the agent-economics per-prompt metadata schema: `ts`, `family`, logical `agent_id`, `prompt_file` and `prompt_sha256` (never the prompt body or secrets), `prompt_ratios`, `owner_ratios`, `alpha`, `final_weights`, `role`, `band`, `flags`, `step_budget`, chosen/resolved model, `Q` per model, `floor`, `ceiling`, `rationale`; plus the dispatch accounting fields requested by the owner: `effort` tier, `workflow_id`, `card_key`, `units`, `tokens`, `estimated_cost`, `rework_round`, and `capability_tier`. The completion line per job (role, band, model, effort, steps, rounds, first_pass, flags) is appended as a linked record.
+- **Persist**: records are appended to an **append-only ledger** in the VM PostgreSQL store, schema `agent-economics` (logical name; created by the orchestrator change, not by AOUI). No `UPDATE` or `DELETE` grants; corrections are new appended records referencing the original. Retention keeps history for day/week and longer rollups.
+- **Non-blocking**: the logging hook never blocks a dispatch. If the store is unavailable, records go to a local spool and are appended later with their original timestamp; deferred writes are counted and surfaced, never dropped silently.
+- **Honesty**: missing usage is stored as `unknown`, never `0`; estimates carry their rate source and rate date, and relative cost units are used where no public price exists.
+- **Engine visibility**: rework-round count, input-soundness verdict, and chosen capability tier are also workflow state / search attributes in the durable workflow engine, so the panels can cross-check the ledger against engine history.
+- **Spec**: `features/agent_dispatch_metadata_ledger.feature` (5 scenarios).
+
+### 14.3 `AOUI-F13` Live Agent-Fleet Panel (W1)
+
+Per active agent: role, resolved model (shown as role-resolved tier), effort tier, current workflow and card, rework-round count, and chosen capability tier. Data comes from the role-to-model routing configuration (provider-agnostic), the engine visibility adapter (running workflows and escalation state), and the latest ledger records. A rework escalation to a more capable tier is visible with a link to the decision in engine history. If `AOUI-F12` is not delivered, the panel shows `METADATA_NOT_AVAILABLE` and never guesses or shows zero. Read-only through `aoui_ro` (`SELECT` only on the ledger). **Spec**: `features/agent_fleet_panel.feature` (4 scenarios).
+
+### 14.4 `AOUI-F14` Cost and Effort Accounting Panel (W1)
+
+Units and tokens per agent, role, and job; rollups by day and week and by agent, role, and job, including finished dispatches; status against configured daily caps (for example a top-tier daily unit cap) with `WITHIN_CAP` / `ADVISORY: CAP REACHED`; estimated cost by effort tier x model tier with the estimate basis shown. Historical rollups read the persisted ledger, so accounting does not depend on the live view. Unknown usage is displayed as `unknown` with a count of unknown records. **Spec**: `features/cost_effort_accounting_panel.feature` (4 scenarios).
+
+### 14.5 Backlog Cards and COSMIC Size (ISO/IEC 19761)
+
+| Backlog card | Feature | Repository | Entry (E) | Exit (X) | Read (R) | Write (W) | Total (CFP) |
+|---|---|---|---:|---:|---:|---:|---:|
+| Dispatch metadata emission and append-only ledger (precondition) | `AOUI-F12` | orchestrator repository | 3 | 4 | 3 | 3 | 13 |
+| Live agent-fleet panel | `AOUI-F13` | `agentive-orchestrator-ui` | 2 | 3 | 4 | 0 | 9 |
+| Cost and effort accounting panel with rollups and cap status | `AOUI-F14` | `agentive-orchestrator-ui` | 3 | 4 | 4 | 0 | 11 |
+| **Backlog total** | | | **8** | **11** | **11** | **3** | **33 CFP** |
+
+Dependencies: `AOUI-F13` and `AOUI-F14` depend on `AOUI-F12` and on the Phase 1 skeleton (`AOUI-3`). These backlog items are tracked as defined features; they are scheduled after the first build card and are not dispatched with it.
