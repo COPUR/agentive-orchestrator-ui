@@ -1,0 +1,32 @@
+# Free-only CI: self-hosted runners only (label copur-free), never a hosted runner, never a paid service.
+# Specification repository: the gate lints the Gherkin specs and the markdown documents.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  spec-lint:
+    runs-on: [self-hosted, copur-free, linux]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Gherkin parser (vendored wheels, sha256-checked, no network)
+        run: |
+          cd tools/ci/vendor
+          sha256sum -c <<'SUMS'
+          1304e68170d979a9b94cb9c1aea2e77178239f03b7dc0b9a4b859d8db4f0d6e7  gherkin_official-43.1.0-py3-none-any.whl
+          481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8  typing_extensions-4.16.0-py3-none-any.whl
+          SUMS
+          cd ../../..
+          python3 -m venv .venv-ci
+          .venv-ci/bin/pip install --quiet --no-index --no-deps tools/ci/vendor/gherkin_official-43.1.0-py3-none-any.whl tools/ci/vendor/typing_extensions-4.16.0-py3-none-any.whl
+      - name: Gherkin lint over features/*.feature (orchestrator acceptance lint)
+        run: PYTHONPATH=tools/ci .venv-ci/bin/python tools/ci/check_features.py
+      - name: Markdown lint over the specification documents
+        run: python3 tools/ci/markdown_lint.py .
