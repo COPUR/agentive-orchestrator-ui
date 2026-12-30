@@ -1,4 +1,4 @@
-# Free-only CI: self-hosted runners only (label copur-free), never a hosted runner, never a paid service.
+# Free-only CI: public repositories use free standard GitHub-hosted ubuntu-latest; private repositories use free self-hosted runners (label copur-free). Never a paid service.
 # Specification repository: the gate lints the Gherkin specs and the markdown documents.
 name: ci
 on:
@@ -12,7 +12,7 @@ permissions:
   contents: read
 jobs:
   spec-lint:
-    runs-on: [self-hosted, copur-free, linux]
+    runs-on: ${{ github.event.repository.private && fromJSON('["self-hosted","linux","copur-free"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -30,3 +30,5 @@ jobs:
         run: PYTHONPATH=tools/ci .venv-ci/bin/python tools/ci/check_features.py
       - name: Markdown lint over the specification documents
         run: python3 tools/ci/markdown_lint.py .
+      - name: CI workflow visibility runner guardrail tests
+        run: python3 -m unittest discover -s tests -v
