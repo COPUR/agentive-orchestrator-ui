@@ -117,9 +117,47 @@ def extract_session_token(environ: Mapping[str, Any]) -> str:
     return ""
 
 
+def authenticate_oidc_claims(
+    claims: Mapping[str, Any],
+    *,
+    issuer: str,
+    audience: str,
+    role_claim: str = "roles",
+    now: float | None = None,
+) -> SessionPrincipal | None:
+    """Bind verified OIDC token claims strictly to viewer, release-manager, or owner (no auditor/agent roles)."""
+    if not issuer or not audience or not isinstance(claims, Mapping):
+        return None
+    if str(claims.get("iss") or "").strip() != issuer.strip():
+        return None
+    aud_val = claims.get("aud")
+    aud_set = {str(x).strip() for x in aud_val} if isinstance(aud_val, (list, tuple, set)) else {str(aud_val or "").strip()}
+    if audience.strip() not in aud_set:
+        return None
+    exp = int(claims.get("exp") or 0)
+    now_ts = int(time.time() if now is None else now)
+    if exp <= now_ts:
+        return None
+
+    node: Any = claims
+    for seg in (role_claim or "roles").split("."):
+        node = node.get(seg) if isinstance(node, Mapping) else None
+    raw_roles = [node] if isinstance(node, str) else (list(node) if isinstance(node, (list, tuple, set)) else [])
+    for candidate in raw_roles:
+        norm = str(candidate or "").strip().lower()
+        if norm in ALLOWED_ROLES:
+            return SessionPrincipal(actor=norm, role=norm, exp=exp)
+    return None
+
+
+def _is_gate_bypass_path(path: str) -> bool:
+    low = path.lower().rstrip("/")
+    return low == "/api/v1/gates/bypass" or low.endswith("/force-eligible") or low.endswith("/override")
+
+
 def evaluate_rbac(*, principal: SessionPrincipal | None, method: str, path: str) -> tuple[bool, int, str]:
     """Evaluate RBAC and Phase-1 read-only / no-gate-bypass policy."""
-    if path == "/api/v1/gates/bypass":
+    if _is_gate_bypass_path(path):
         if principal is None:
             return False, 401, "UNAUTHORIZED"
         return False, 403, "GATE_BYPASS_FORBIDDEN"
@@ -132,7 +170,7 @@ def evaluate_rbac(*, principal: SessionPrincipal | None, method: str, path: str)
             "/api/v1/onboarding",
             "/api/v1/portfolio",
             "/api/v1/portfolio/stream",
-        ):
+        ) or path.startswith("/api/v1/faults/"):
             return False, 405, "METHOD_NOT_ALLOWED"
         return False, 403, "ACCESS_DENIED"
     return True, 200, "ALLOW"

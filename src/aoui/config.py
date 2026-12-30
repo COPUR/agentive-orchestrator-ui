@@ -9,6 +9,7 @@ from typing import Mapping
 
 MAX_STATEMENT_TIMEOUT_MS = 2000
 ALLOWED_READONLY_ROLES = frozenset({"aoui_ro", "readonly", "ro_reader"})
+ALLOWED_AUTH_MODES = frozenset({"local", "oidc"})
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,10 @@ class AouiConfig:
     auth_user_file: str
     session_secret: bytes
     session_ttl_s: int
+    auth_mode: str = "local"
+    oidc_issuer: str = ""
+    oidc_audience: str = ""
+    oidc_role_claim: str = "roles"
 
 
 def _load_session_secret(source: Mapping[str, str]) -> bytes:
@@ -68,6 +73,15 @@ def load_config(env: Mapping[str, str] | None = None) -> AouiConfig:
     ledger_path = str(source.get("AOUI_LEDGER_PATH") or "").strip()
     auth_user_file = str(source.get("AOUI_AUTH_USER_FILE") or "").strip()
 
+    auth_mode = str(source.get("AOUI_AUTH_MODE") or "local").strip().lower()
+    if auth_mode not in ALLOWED_AUTH_MODES:
+        raise ValueError(f"AOUI_AUTH_MODE must be one of {sorted(ALLOWED_AUTH_MODES)}, got {auth_mode!r}")
+    oidc_issuer = str(source.get("AOUI_OIDC_ISSUER") or "").strip()
+    oidc_audience = str(source.get("AOUI_OIDC_AUDIENCE") or "").strip()
+    oidc_role_claim = str(source.get("AOUI_OIDC_ROLE_CLAIM") or "roles").strip() or "roles"
+    if auth_mode == "oidc" and (not oidc_issuer or not oidc_audience):
+        raise ValueError("AOUI_OIDC_ISSUER and AOUI_OIDC_AUDIENCE are required when AOUI_AUTH_MODE=oidc")
+
     return AouiConfig(
         host=host,
         port=port,
@@ -78,4 +92,8 @@ def load_config(env: Mapping[str, str] | None = None) -> AouiConfig:
         auth_user_file=auth_user_file,
         session_secret=session_secret,
         session_ttl_s=ttl_s,
+        auth_mode=auth_mode,
+        oidc_issuer=oidc_issuer,
+        oidc_audience=oidc_audience,
+        oidc_role_claim=oidc_role_claim,
     )
