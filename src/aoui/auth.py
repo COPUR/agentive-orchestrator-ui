@@ -126,7 +126,13 @@ def evaluate_rbac(*, principal: SessionPrincipal | None, method: str, path: str)
     if principal is None:
         return False, 401, "UNAUTHORIZED"
     if method.upper() not in ("GET", "HEAD"):
-        if path in ("/api/v1/ledger", "/api/v1/families", "/api/v1/onboarding"):
+        if path in (
+            "/api/v1/ledger",
+            "/api/v1/families",
+            "/api/v1/onboarding",
+            "/api/v1/portfolio",
+            "/api/v1/portfolio/stream",
+        ):
             return False, 405, "METHOD_NOT_ALLOWED"
         return False, 403, "ACCESS_DENIED"
     return True, 200, "ALLOW"
