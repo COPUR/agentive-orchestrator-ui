@@ -22,6 +22,7 @@ from .auth import (
 from .config import AouiConfig
 from .ledger_adapter import JsonlReadOnlyLedgerAdapter, ReadOnlyLedgerAdapter
 from .masking import sanitize_payload, sanitize_text
+from .onboarding_registry import OnboardingRegistry, default_aoui_registry
 
 
 def _new_corr_id() -> str:
@@ -81,10 +82,12 @@ def create_app(
     cfg: AouiConfig,
     *,
     adapter: ReadOnlyLedgerAdapter | None = None,
+    onboarding: OnboardingRegistry | None = None,
     audit_sink: Callable[[dict[str, Any]], Any] | None = None,
 ):
     """Create the stateless WSGI application bound to a read-only ledger adapter."""
     ro_adapter: ReadOnlyLedgerAdapter = adapter or JsonlReadOnlyLedgerAdapter(cfg.ledger_path)
+    ro_onboarding: OnboardingRegistry = onboarding or default_aoui_registry()
     emit_audit = audit_sink or _default_audit_sink
 
     def _audit(corr_id: str, role: str, method: str, path: str, status: int, verdict: str) -> None:
@@ -195,6 +198,18 @@ def create_app(
                 fams = [f.to_dict() for f in ro_adapter.list_families()]
                 _audit(corr_id, role_label, method, path, 200, "ALLOW")
                 return _json_response(start_response, 200, {"read_only": True, "families": fams})
+
+            if path == "/api/v1/onboarding":
+                _audit(corr_id, role_label, method, path, 200, "ALLOW")
+                return _json_response(
+                    start_response,
+                    200,
+                    {
+                        "read_only": True,
+                        "families": ro_onboarding.list_families(),
+                        "public_sync_queue": ro_onboarding.list_public_sync_queue(),
+                    },
+                )
         except Exception:
             _audit(corr_id, role_label, method, path, 503, "STORE_UNAVAILABLE")
             return _json_response(start_response, 503, {"error": "STORE_UNAVAILABLE", "correlation_id": corr_id})
