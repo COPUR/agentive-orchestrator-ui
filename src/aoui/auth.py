@@ -132,6 +132,8 @@ def evaluate_rbac(*, principal: SessionPrincipal | None, method: str, path: str)
             "/api/v1/onboarding",
             "/api/v1/portfolio",
             "/api/v1/portfolio/stream",
+            "/api/v1/runs",
+            "/api/v1/plan",
         ):
             return False, 405, "METHOD_NOT_ALLOWED"
         return False, 403, "ACCESS_DENIED"

@@ -23,11 +23,21 @@ from .config import AouiConfig
 from .ledger_adapter import JsonlReadOnlyLedgerAdapter, ReadOnlyLedgerAdapter
 from .masking import sanitize_payload, sanitize_text
 from .onboarding_registry import OnboardingRegistry, default_aoui_registry
+from .plan_graph import (
+    InMemoryPlanGraphProvider,
+    PlanGraphProvider,
+    render_plan_workspace_html,
+)
 from .portfolio_health import (
     InMemoryPortfolioHealthProvider,
     PortfolioHealthProvider,
     format_portfolio_sse,
     render_portfolio_sections_html,
+)
+from .run_ledger import (
+    InMemoryRunLedgerProvider,
+    RunLedgerProvider,
+    render_run_ledger_sections_html,
 )
 
 
@@ -60,6 +70,7 @@ def _render_portfolio_html(
     principal: SessionPrincipal,
     rows: list[dict[str, Any]],
     portfolio_snapshot: dict[str, Any] | None = None,
+    run_ledger_block: str = "",
 ) -> bytes:
     tr_items = []
     for r in rows:
@@ -84,7 +95,7 @@ def _render_portfolio_html(
         f"<body><header><h1>Agentive Orchestrator UI</h1><p>Mode: read-only | Role: {html.escape(principal.role)}</p></header>"
         f"<main>{portfolio_block}<section aria-label='Delivery Ledger'><table><thead>"
         "<tr><th>Family</th><th>Card</th><th>Stage</th><th>Gate A</th><th>Gate B</th><th>Role</th><th>Summary</th></tr>"
-        f"</thead><tbody>{tbody}</tbody></table></section></main></body></html>"
+        f"</thead><tbody>{tbody}</tbody></table></section>{run_ledger_block}</main></body></html>"
     )
     return doc.encode("utf-8")
 
@@ -95,12 +106,16 @@ def create_app(
     adapter: ReadOnlyLedgerAdapter | None = None,
     onboarding: OnboardingRegistry | None = None,
     portfolio_provider: PortfolioHealthProvider | None = None,
+    run_ledger_provider: RunLedgerProvider | None = None,
+    plan_graph_provider: PlanGraphProvider | None = None,
     audit_sink: Callable[[dict[str, Any]], Any] | None = None,
 ):
     """Create the stateless WSGI application bound to a read-only ledger adapter."""
     ro_adapter: ReadOnlyLedgerAdapter = adapter or JsonlReadOnlyLedgerAdapter(cfg.ledger_path)
     ro_onboarding: OnboardingRegistry = onboarding or default_aoui_registry()
     ro_portfolio: PortfolioHealthProvider = portfolio_provider or InMemoryPortfolioHealthProvider()
+    ro_runs: RunLedgerProvider = run_ledger_provider or InMemoryRunLedgerProvider()
+    ro_plan: PlanGraphProvider = plan_graph_provider or InMemoryPlanGraphProvider()
     emit_audit = audit_sink or _default_audit_sink
 
     def _audit(corr_id: str, role: str, method: str, path: str, status: int, verdict: str) -> None:
@@ -117,7 +132,16 @@ def create_app(
         )
 
     def _json_response(start_response, status_code: int, payload: Mapping[str, Any], *, extra_headers: list[tuple[str, str]] | None = None) -> list[bytes]:
-        reasons = {200: "OK", 304: "Not Modified", 401: "Unauthorized", 403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 503: "Service Unavailable"}
+        reasons = {
+            200: "OK",
+            304: "Not Modified",
+            400: "Bad Request",
+            401: "Unauthorized",
+            403: "Forbidden",
+            404: "Not Found",
+            405: "Method Not Allowed",
+            503: "Service Unavailable",
+        }
         raw = json.dumps(sanitize_payload(dict(payload)), sort_keys=True).encode("utf-8")
         headers = [
             ("Content-Type", "application/json; charset=utf-8"),
@@ -182,12 +206,40 @@ def create_app(
             try:
                 rows = [r.to_masked_dict() for r in ro_adapter.list_delivery_rows()]
                 p_snap = ro_portfolio.snapshot()
+                r_snap = ro_runs.snapshot()
+                sel_card = (query.get("card") or [""])[0].strip()
+                drawer = ro_runs.get_evidence_drawer(sel_card) if sel_card else None
+                show_returns = (query.get("returns") or [""])[0].strip() in ("1", "true")
+                run_block = render_run_ledger_sections_html(
+                    r_snap, selected_drawer=drawer, show_returns=show_returns
+                )
             except Exception:
                 _audit(corr_id, principal.role, method, path, 503, "STORE_UNAVAILABLE")
                 return _json_response(start_response, 503, {"error": "STORE_UNAVAILABLE", "correlation_id": corr_id})
-            body = _render_portfolio_html(principal, rows, p_snap)
+            body = _render_portfolio_html(principal, rows, p_snap, run_block)
             start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"), ("X-Content-Type-Options", "nosniff")])
             return [body]
+
+        if path == "/plan" and method == "GET":
+            if principal is None:
+                _audit(corr_id, "anonymous", method, path, 302, "REDIRECT_LOGIN")
+                start_response("302 Found", [("Location", "/login")])
+                return [b""]
+            fam_q = (query.get("family") or [None])[0]
+            view_q = (query.get("view") or ["matrix"])[0]
+            card_q = (query.get("card") or [None])[0]
+            try:
+                plan_snap = ro_plan.snapshot(family=fam_q, view=view_q, selected_card=card_q)
+            except ValueError:
+                _audit(corr_id, principal.role, method, path, 400, "INVALID_PLAN_QUERY")
+                return _json_response(start_response, 400, {"error": "INVALID_PLAN_QUERY", "correlation_id": corr_id})
+            except Exception:
+                _audit(corr_id, principal.role, method, path, 503, "STORE_UNAVAILABLE")
+                return _json_response(start_response, 503, {"error": "STORE_UNAVAILABLE", "correlation_id": corr_id})
+            html_bytes = render_plan_workspace_html(plan_snap, role=principal.role).encode("utf-8")
+            _audit(corr_id, principal.role, method, path, 200, "ALLOW")
+            start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"), ("X-Content-Type-Options", "nosniff")])
+            return [html_bytes]
 
         allowed, status_code, verdict = evaluate_rbac(principal=principal, method=method, path=path)
         role_label = principal.role if principal else "anonymous"
@@ -247,6 +299,40 @@ def create_app(
                     ],
                 )
                 return [format_portfolio_sse(snap)]
+
+            if path == "/api/v1/runs":
+                snap = dict(ro_runs.snapshot())
+                sel_card = (query.get("card") or [""])[0].strip()
+                if sel_card:
+                    drawer = ro_runs.get_evidence_drawer(sel_card)
+                    if drawer is None:
+                        _audit(corr_id, role_label, method, path, 404, "CARD_NOT_FOUND")
+                        return _json_response(start_response, 404, {"error": "CARD_NOT_FOUND", "correlation_id": corr_id})
+                    snap["selected_drawer"] = drawer
+                raw = json.dumps(sanitize_payload(snap), sort_keys=True).encode("utf-8")
+                etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+                if str(environ.get("HTTP_IF_NONE_MATCH") or "").strip() == etag:
+                    start_response("304 Not Modified", [("ETag", etag)])
+                    return [b""]
+                _audit(corr_id, role_label, method, path, 200, "ALLOW")
+                return _json_response(start_response, 200, snap, extra_headers=[("ETag", etag)])
+
+            if path == "/api/v1/plan":
+                fam_q = (query.get("family") or [None])[0]
+                view_q = (query.get("view") or ["matrix"])[0]
+                card_q = (query.get("card") or [None])[0]
+                try:
+                    plan_snap = ro_plan.snapshot(family=fam_q, view=view_q, selected_card=card_q)
+                except ValueError:
+                    _audit(corr_id, role_label, method, path, 400, "INVALID_PLAN_QUERY")
+                    return _json_response(start_response, 400, {"error": "INVALID_PLAN_QUERY", "correlation_id": corr_id})
+                raw = json.dumps(sanitize_payload(plan_snap), sort_keys=True).encode("utf-8")
+                etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+                if str(environ.get("HTTP_IF_NONE_MATCH") or "").strip() == etag:
+                    start_response("304 Not Modified", [("ETag", etag)])
+                    return [b""]
+                _audit(corr_id, role_label, method, path, 200, "ALLOW")
+                return _json_response(start_response, 200, plan_snap, extra_headers=[("ETag", etag)])
         except Exception:
             _audit(corr_id, role_label, method, path, 503, "STORE_UNAVAILABLE")
             return _json_response(start_response, 503, {"error": "STORE_UNAVAILABLE", "correlation_id": corr_id})
