@@ -11,6 +11,10 @@ import sys
 import urllib.parse
 from typing import Any, Callable, Mapping
 
+from .acl_boundary import (
+    InMemoryWorkflowVisibilityReadAdapter,
+    WorkflowVisibilityReadAdapter,
+)
 from .auth import (
     SessionPrincipal,
     authenticate_user_file,
@@ -95,20 +99,34 @@ def create_app(
     adapter: ReadOnlyLedgerAdapter | None = None,
     onboarding: OnboardingRegistry | None = None,
     portfolio_provider: PortfolioHealthProvider | None = None,
+    visibility_adapter: WorkflowVisibilityReadAdapter | None = None,
     audit_sink: Callable[[dict[str, Any]], Any] | None = None,
 ):
     """Create the stateless WSGI application bound to a read-only ledger adapter."""
     ro_adapter: ReadOnlyLedgerAdapter = adapter or JsonlReadOnlyLedgerAdapter(cfg.ledger_path)
     ro_onboarding: OnboardingRegistry = onboarding or default_aoui_registry()
     ro_portfolio: PortfolioHealthProvider = portfolio_provider or InMemoryPortfolioHealthProvider()
+    ro_visibility: WorkflowVisibilityReadAdapter = visibility_adapter or InMemoryWorkflowVisibilityReadAdapter()
     emit_audit = audit_sink or _default_audit_sink
 
-    def _audit(corr_id: str, role: str, method: str, path: str, status: int, verdict: str) -> None:
+    def _resolve_audit_target(path: str, query: Mapping[str, list[str]]) -> str:
+        for qk in ("family", "card"):
+            qv = (query.get(qk) or [""])[0].strip()
+            if qv:
+                return sanitize_text(qv)
+        parts = [seg for seg in path.split("/") if seg]
+        if len(parts) >= 4 and parts[0] == "api" and parts[1] == "v1" and parts[2] in ("cards", "faults"):
+            return sanitize_text(parts[3])
+        return sanitize_text(path)
+
+    def _audit(corr_id: str, role: str, method: str, path: str, status: int, verdict: str, target: str = "") -> None:
         emit_audit(
             {
                 "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "correlation_id": corr_id,
                 "role": role,
+                "action": f"{method} {path}",
+                "target": target or sanitize_text(path),
                 "method": method,
                 "path": path,
                 "status": status,
@@ -179,8 +197,9 @@ def create_app(
                 _audit(corr_id, "anonymous", method, path, 302, "REDIRECT_LOGIN")
                 start_response("302 Found", [("Location", "/login")])
                 return [b""]
+            fam_filter = (query.get("family") or [None])[0]
             try:
-                rows = [r.to_masked_dict() for r in ro_adapter.list_delivery_rows()]
+                rows = [r.to_masked_dict() for r in ro_adapter.list_delivery_rows(family=fam_filter)]
                 p_snap = ro_portfolio.snapshot()
             except Exception:
                 _audit(corr_id, principal.role, method, path, 503, "STORE_UNAVAILABLE")
@@ -189,10 +208,11 @@ def create_app(
             start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"), ("X-Content-Type-Options", "nosniff")])
             return [body]
 
+        audit_target = _resolve_audit_target(path, query)
         allowed, status_code, verdict = evaluate_rbac(principal=principal, method=method, path=path)
         role_label = principal.role if principal else "anonymous"
         if not allowed:
-            _audit(corr_id, role_label, method, path, status_code, verdict)
+            _audit(corr_id, role_label, method, path, status_code, verdict, audit_target)
             return _json_response(start_response, status_code, {"error": verdict, "correlation_id": corr_id})
 
         try:
@@ -237,7 +257,7 @@ def create_app(
 
             if path == "/api/v1/portfolio/stream":
                 snap = ro_portfolio.snapshot()
-                _audit(corr_id, role_label, method, path, 200, "ALLOW")
+                _audit(corr_id, role_label, method, path, 200, "ALLOW", audit_target)
                 start_response(
                     "200 OK",
                     [
@@ -247,6 +267,15 @@ def create_app(
                     ],
                 )
                 return [format_portfolio_sse(snap)]
+
+            if path.startswith("/api/v1/faults/"):
+                run_id = path[len("/api/v1/faults/") :].strip("/")
+                fault = ro_visibility.inspect_run_fault(run_id) if run_id else None
+                if fault is None:
+                    _audit(corr_id, role_label, method, path, 404, "RUN_NOT_FOUND", audit_target)
+                    return _json_response(start_response, 404, {"error": "RUN_NOT_FOUND", "correlation_id": corr_id})
+                _audit(corr_id, role_label, method, path, 200, "ALLOW", audit_target)
+                return _json_response(start_response, 200, fault)
         except Exception:
             _audit(corr_id, role_label, method, path, 503, "STORE_UNAVAILABLE")
             return _json_response(start_response, 503, {"error": "STORE_UNAVAILABLE", "correlation_id": corr_id})

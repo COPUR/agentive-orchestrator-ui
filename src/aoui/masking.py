@@ -18,8 +18,12 @@ _SECRET_PATTERNS = (
     re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._+/=-]{12,}"),
     re.compile(r"(?i)\b(?:password|passwd|pwd|secret|token|api[_-]?key)\s*[:=]\s*\S+"),
 )
-_TRACEBACK_BLOCK_RE = re.compile(r"Traceback \(most recent call last\):\n(?:[ \t]+.*\n)+")
-_TRACE_FILE_LINE_RE = re.compile(r'File\s+["\'][^"\']+["\'],\s*line\s+\d+(?:,\s*in\s+\S+)?')
+_TRACEBACK_BLOCK_RE = re.compile(r"Traceback \(most recent call last\):(?:\n(?:[ \t]+.*)*)?")
+_TRACE_FILE_LINE_RE = re.compile(r'File\s+["\'][^"\']+["\'],\s*line\s+\d+(?:,\s*in\s+\S+)?|\bline\s+\d+,\s*in\s+\S+')
+_DSN_URI_RE = re.compile(
+    r"\b(?:postgres(?:ql)?|mysql|redis|mongodb|amqp|http|https)://[^\s'\"`)\]},;]+",
+    re.IGNORECASE,
+)
 _ABS_UNIX_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9._:/-])/(?:home|Users|opt|var|etc|tmp|private|root|srv|mnt|media|usr/local|proc|sys)(?:/[^\s'\"`)\]},;]+)+"
 )
@@ -27,17 +31,22 @@ _TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9._-])~/[^\s'\"`)\]},;]+")
 _WIN_PATH_RE = re.compile(r"\b[A-Za-z]:\\(?:[^\s'\"`)\]},;\\]+\\)*[^\s'\"`)\]},;\\]+")
 _REL_PATH_RE = re.compile(r"(?<![A-Za-z0-9._-])\.\.?/[^\s'\"`)\]},;]+")
 _EMAIL_OR_USER_HOST_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\b")
-_HOST_PORT_RE = re.compile(r"\b(?:127\.0\.0\.1|localhost|(?:\d{1,3}\.){3}\d{1,3}):\d{2,5}\b", re.IGNORECASE)
+_HOST_PORT_RE = re.compile(
+    r"\b(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+):\d{2,5}\b",
+    re.IGNORECASE,
+)
+_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _LOCAL_HOST_RE = re.compile(
-    r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:local|internal|lan|home\.arpa)\b", re.IGNORECASE
+    r"\b[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.(?:local|internal|lan|corp|home\.arpa)\b", re.IGNORECASE
 )
 _LOGICAL_ROLE_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 _ALLOWED_ROLE_PREFIXES = ("owner", "viewer", "release-manager", "chief-", "platform-", "independent-", "ba-", "gate-")
 
 
 def sanitize_text(text: str) -> str:
-    """Scrub secrets, tracebacks, host paths, personal emails, internal hosts, and ports."""
+    """Scrub secrets, DSNs, tracebacks, host paths, personal emails, internal hosts, and ports."""
     out = str(text or "")
+    out = _DSN_URI_RE.sub("[dsn-redacted]", out)
     for pat in _SECRET_PATTERNS:
         out = pat.sub("[redacted]", out)
     out = _TRACEBACK_BLOCK_RE.sub("[trace-redacted] ", out)
@@ -48,6 +57,7 @@ def sanitize_text(text: str) -> str:
     out = _REL_PATH_RE.sub("[path-redacted]", out)
     out = _EMAIL_OR_USER_HOST_RE.sub("[redacted]", out)
     out = _HOST_PORT_RE.sub("[host-redacted]", out)
+    out = _IPV4_RE.sub("[host-redacted]", out)
     out = _LOCAL_HOST_RE.sub("[host-redacted]", out)
     return out
 
