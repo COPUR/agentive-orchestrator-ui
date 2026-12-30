@@ -23,6 +23,12 @@ from .config import AouiConfig
 from .ledger_adapter import JsonlReadOnlyLedgerAdapter, ReadOnlyLedgerAdapter
 from .masking import sanitize_payload, sanitize_text
 from .onboarding_registry import OnboardingRegistry, default_aoui_registry
+from .portfolio_health import (
+    InMemoryPortfolioHealthProvider,
+    PortfolioHealthProvider,
+    format_portfolio_sse,
+    render_portfolio_sections_html,
+)
 
 
 def _new_corr_id() -> str:
@@ -50,7 +56,11 @@ def _render_login_html(error_msg: str = "") -> bytes:
     return doc.encode("utf-8")
 
 
-def _render_portfolio_html(principal: SessionPrincipal, rows: list[dict[str, Any]]) -> bytes:
+def _render_portfolio_html(
+    principal: SessionPrincipal,
+    rows: list[dict[str, Any]],
+    portfolio_snapshot: dict[str, Any] | None = None,
+) -> bytes:
     tr_items = []
     for r in rows:
         tr_items.append(
@@ -65,13 +75,14 @@ def _render_portfolio_html(principal: SessionPrincipal, rows: list[dict[str, Any
             "</tr>"
         )
     tbody = "".join(tr_items) or "<tr><td colspan='7'>No delivery rows available</td></tr>"
+    portfolio_block = render_portfolio_sections_html(portfolio_snapshot) if portfolio_snapshot else ""
     doc = (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<title>Agentive Orchestrator UI</title>"
         "<style>:root{color-scheme:light dark}body{font-family:system-ui,sans-serif;margin:16px}"
-        "table{border-collapse:collapse;width:100%}th,td{border:1px solid #888;padding:6px 8px;text-align:left}</style></head>"
+        "table{border-collapse:collapse;width:100%;margin-bottom:16px}th,td{border:1px solid #888;padding:6px 8px;text-align:left}</style></head>"
         f"<body><header><h1>Agentive Orchestrator UI</h1><p>Mode: read-only | Role: {html.escape(principal.role)}</p></header>"
-        "<main><section aria-label='Delivery Ledger'><table><thead>"
+        f"<main>{portfolio_block}<section aria-label='Delivery Ledger'><table><thead>"
         "<tr><th>Family</th><th>Card</th><th>Stage</th><th>Gate A</th><th>Gate B</th><th>Role</th><th>Summary</th></tr>"
         f"</thead><tbody>{tbody}</tbody></table></section></main></body></html>"
     )
@@ -83,11 +94,13 @@ def create_app(
     *,
     adapter: ReadOnlyLedgerAdapter | None = None,
     onboarding: OnboardingRegistry | None = None,
+    portfolio_provider: PortfolioHealthProvider | None = None,
     audit_sink: Callable[[dict[str, Any]], Any] | None = None,
 ):
     """Create the stateless WSGI application bound to a read-only ledger adapter."""
     ro_adapter: ReadOnlyLedgerAdapter = adapter or JsonlReadOnlyLedgerAdapter(cfg.ledger_path)
     ro_onboarding: OnboardingRegistry = onboarding or default_aoui_registry()
+    ro_portfolio: PortfolioHealthProvider = portfolio_provider or InMemoryPortfolioHealthProvider()
     emit_audit = audit_sink or _default_audit_sink
 
     def _audit(corr_id: str, role: str, method: str, path: str, status: int, verdict: str) -> None:
@@ -168,10 +181,11 @@ def create_app(
                 return [b""]
             try:
                 rows = [r.to_masked_dict() for r in ro_adapter.list_delivery_rows()]
+                p_snap = ro_portfolio.snapshot()
             except Exception:
                 _audit(corr_id, principal.role, method, path, 503, "STORE_UNAVAILABLE")
                 return _json_response(start_response, 503, {"error": "STORE_UNAVAILABLE", "correlation_id": corr_id})
-            body = _render_portfolio_html(principal, rows)
+            body = _render_portfolio_html(principal, rows, p_snap)
             start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"), ("X-Content-Type-Options", "nosniff")])
             return [body]
 
@@ -210,6 +224,29 @@ def create_app(
                         "public_sync_queue": ro_onboarding.list_public_sync_queue(),
                     },
                 )
+
+            if path == "/api/v1/portfolio":
+                snap = ro_portfolio.snapshot()
+                raw = json.dumps(sanitize_payload(snap), sort_keys=True).encode("utf-8")
+                etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+                if str(environ.get("HTTP_IF_NONE_MATCH") or "").strip() == etag:
+                    start_response("304 Not Modified", [("ETag", etag)])
+                    return [b""]
+                _audit(corr_id, role_label, method, path, 200, "ALLOW")
+                return _json_response(start_response, 200, snap, extra_headers=[("ETag", etag)])
+
+            if path == "/api/v1/portfolio/stream":
+                snap = ro_portfolio.snapshot()
+                _audit(corr_id, role_label, method, path, 200, "ALLOW")
+                start_response(
+                    "200 OK",
+                    [
+                        ("Content-Type", "text/event-stream; charset=utf-8"),
+                        ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff"),
+                    ],
+                )
+                return [format_portfolio_sse(snap)]
         except Exception:
             _audit(corr_id, role_label, method, path, 503, "STORE_UNAVAILABLE")
             return _json_response(start_response, 503, {"error": "STORE_UNAVAILABLE", "correlation_id": corr_id})
