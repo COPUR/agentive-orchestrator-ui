@@ -1,5 +1,5 @@
-# Free-only CI: self-hosted runners only (label copur-free), never a hosted runner, never a paid service.
-# Specification repository: the gate lints the Gherkin specs and the markdown documents.
+# Free-only visibility-safe CI: public repositories use free GitHub-hosted ubuntu-24.04 runners;
+# private repositories use self-hosted runners (label copur-free). Never a paid service.
 name: ci
 on:
   pull_request:
@@ -12,10 +12,10 @@ permissions:
   contents: read
 jobs:
   spec-lint:
-    runs-on: [self-hosted, copur-free, linux]
+    runs-on: "${{ github.event.repository.visibility == 'public' && 'ubuntu-24.04' || fromJSON('[\"self-hosted\", \"copur-free\", \"linux\"]') }}"
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install pinned Gherkin parser (vendored wheels, sha256-checked, no network)
         run: |
           cd tools/ci/vendor
@@ -30,3 +30,45 @@ jobs:
         run: PYTHONPATH=tools/ci .venv-ci/bin/python tools/ci/check_features.py
       - name: Markdown lint over the specification documents
         run: python3 tools/ci/markdown_lint.py .
+
+  test-and-coverage:
+    runs-on: "${{ github.event.repository.visibility == 'public' && 'ubuntu-24.04' || fromJSON('[\"self-hosted\", \"copur-free\", \"linux\"]') }}"
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Python 3.12
+        if: runner.environment == 'github-hosted'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install pinned test dependencies
+        run: |
+          python3 -m venv .venv-test
+          .venv-test/bin/pip install --quiet pytest==9.2.0 pytest-cov==7.1.0
+      - name: Run AOUI unit and live WSGI tests with >=85% bundle and per-module coverage
+        run: |
+          PYTHONPATH=src .venv-test/bin/python -m pytest tests/ \
+            -q -p no:cacheprovider \
+            --cov=src/aoui --cov-report=term-missing --cov-report=json:coverage.json --cov-fail-under=85
+          .venv-test/bin/python -c "import json, sys; d=json.load(open('coverage.json')); low=[f'{k}={v[\"summary\"][\"percent_covered\"]:.1f}%' for k,v in d['files'].items() if v['summary']['percent_covered'] < 85.0]; sys.exit('LOW MODULE COV: ' + ', '.join(low) if low else 0)"
+
+  shift-left-security:
+    runs-on: "${{ github.event.repository.visibility == 'public' && 'ubuntu-24.04' || fromJSON('[\"self-hosted\", \"copur-free\", \"linux\"]') }}"
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Install checksum-verified OSS gitleaks
+        if: runner.environment == 'github-hosted'
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/ci-sec"
+          mkdir -p "$dir"
+          curl -fsSL https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz -o "$dir/gitleaks.tar.gz"
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  $dir/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/gitleaks.tar.gz" -C "$dir" gitleaks
+          chmod +x "$dir/gitleaks"
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Run gitleaks secret scan across full history
+        run: gitleaks git --no-banner --redact
