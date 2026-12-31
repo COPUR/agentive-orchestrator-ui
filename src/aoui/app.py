@@ -29,6 +29,11 @@ from .portfolio_health import (
     format_portfolio_sse,
     render_portfolio_sections_html,
 )
+from .run_ledger import (
+    InMemoryRunLedgerProvider,
+    RunLedgerProvider,
+    render_run_ledger_sections_html,
+)
 
 
 def _new_corr_id() -> str:
@@ -60,6 +65,7 @@ def _render_portfolio_html(
     principal: SessionPrincipal,
     rows: list[dict[str, Any]],
     portfolio_snapshot: dict[str, Any] | None = None,
+    run_ledger_html: str = "",
 ) -> bytes:
     tr_items = []
     for r in rows:
@@ -82,7 +88,7 @@ def _render_portfolio_html(
         "<style>:root{color-scheme:light dark}body{font-family:system-ui,sans-serif;margin:16px}"
         "table{border-collapse:collapse;width:100%;margin-bottom:16px}th,td{border:1px solid #888;padding:6px 8px;text-align:left}</style></head>"
         f"<body><header><h1>Agentive Orchestrator UI</h1><p>Mode: read-only | Role: {html.escape(principal.role)}</p></header>"
-        f"<main>{portfolio_block}<section aria-label='Delivery Ledger'><table><thead>"
+        f"<main>{portfolio_block}{run_ledger_html}<section aria-label='Delivery Ledger'><table><thead>"
         "<tr><th>Family</th><th>Card</th><th>Stage</th><th>Gate A</th><th>Gate B</th><th>Role</th><th>Summary</th></tr>"
         f"</thead><tbody>{tbody}</tbody></table></section></main></body></html>"
     )
@@ -95,12 +101,14 @@ def create_app(
     adapter: ReadOnlyLedgerAdapter | None = None,
     onboarding: OnboardingRegistry | None = None,
     portfolio_provider: PortfolioHealthProvider | None = None,
+    run_ledger_provider: RunLedgerProvider | None = None,
     audit_sink: Callable[[dict[str, Any]], Any] | None = None,
 ):
     """Create the stateless WSGI application bound to a read-only ledger adapter."""
     ro_adapter: ReadOnlyLedgerAdapter = adapter or JsonlReadOnlyLedgerAdapter(cfg.ledger_path)
     ro_onboarding: OnboardingRegistry = onboarding or default_aoui_registry()
     ro_portfolio: PortfolioHealthProvider = portfolio_provider or InMemoryPortfolioHealthProvider()
+    ro_runs: RunLedgerProvider = run_ledger_provider or InMemoryRunLedgerProvider()
     emit_audit = audit_sink or _default_audit_sink
 
     def _audit(corr_id: str, role: str, method: str, path: str, status: int, verdict: str) -> None:
@@ -182,10 +190,20 @@ def create_app(
             try:
                 rows = [r.to_masked_dict() for r in ro_adapter.list_delivery_rows()]
                 p_snap = ro_portfolio.snapshot()
+                lr_only = (query.get("filter") or [""])[0].strip().lower() == "learning-returns"
+                selected_card = (query.get("selected_card") or [""])[0].strip()
+                run_rows = ro_runs.list_runs(learning_returns_only=lr_only)
+                drawer = ro_runs.get_evidence_drawer(selected_card) if selected_card else None
+                learning_returns = ro_runs.list_learning_returns()
+                rl_html = render_run_ledger_sections_html(
+                    run_rows,
+                    selected_drawer=drawer,
+                    learning_returns=learning_returns,
+                )
             except Exception:
                 _audit(corr_id, principal.role, method, path, 503, "STORE_UNAVAILABLE")
                 return _json_response(start_response, 503, {"error": "STORE_UNAVAILABLE", "correlation_id": corr_id})
-            body = _render_portfolio_html(principal, rows, p_snap)
+            body = _render_portfolio_html(principal, rows, p_snap, rl_html)
             start_response("200 OK", [("Content-Type", "text/html; charset=utf-8"), ("X-Content-Type-Options", "nosniff")])
             return [body]
 
@@ -247,6 +265,36 @@ def create_app(
                     ],
                 )
                 return [format_portfolio_sse(snap)]
+
+            if path == "/api/v1/runs":
+                fam = (query.get("family") or [None])[0]
+                lr_only = (query.get("filter") or [""])[0].strip().lower() == "learning-returns"
+                runs_payload = {"read_only": True, "runs": ro_runs.list_runs(family=fam, learning_returns_only=lr_only)}
+                raw = json.dumps(sanitize_payload(runs_payload), sort_keys=True).encode("utf-8")
+                etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
+                if str(environ.get("HTTP_IF_NONE_MATCH") or "").strip() == etag:
+                    start_response("304 Not Modified", [("ETag", etag)])
+                    return [b""]
+                _audit(corr_id, role_label, method, path, 200, "ALLOW")
+                return _json_response(start_response, 200, runs_payload, extra_headers=[("ETag", etag)])
+
+            if path == "/api/v1/runs/drawer":
+                card = (query.get("card") or [""])[0].strip()
+                drawer = ro_runs.get_evidence_drawer(card)
+                if drawer is None:
+                    _audit(corr_id, role_label, method, path, 404, "NOT_FOUND")
+                    return _json_response(start_response, 404, {"error": "CARD_NOT_FOUND", "correlation_id": corr_id})
+                _audit(corr_id, role_label, method, path, 200, "ALLOW")
+                return _json_response(start_response, 200, {"read_only": True, "drawer": drawer})
+
+            if path == "/api/v1/learning-returns":
+                fam = (query.get("family") or [None])[0]
+                _audit(corr_id, role_label, method, path, 200, "ALLOW")
+                return _json_response(
+                    start_response,
+                    200,
+                    {"read_only": True, "learning_returns": ro_runs.list_learning_returns(family=fam)},
+                )
         except Exception:
             _audit(corr_id, role_label, method, path, 503, "STORE_UNAVAILABLE")
             return _json_response(start_response, 503, {"error": "STORE_UNAVAILABLE", "correlation_id": corr_id})
